@@ -22,6 +22,9 @@ class Settings(BaseSettings):
 
     # ── Redis ───────────────────────────────────────────────────────
     redis_url: str = "redis://localhost:6379/0"
+    use_redis_buffer: bool = True
+    telemetry_api_key: str = "test-api-key"
+    retention_days: int = 7
 
     # ── Application ─────────────────────────────────────────────────
     app_env: str = "development"
@@ -31,7 +34,7 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:5173,http://localhost:3000"
 
     # ── Rate Limiting ───────────────────────────────────────────────
-    rate_limit_per_minute: int = 120
+    rate_limit_per_minute: int = 1000000
 
     # ── Database Pool ───────────────────────────────────────────────
     db_pool_size: int = 5

@@ -11,6 +11,7 @@ services:
     environment:
       - DATABASE_URL=postgresql://postgres:postgres@db:5432/robotfleet
       - REDIS_URL=redis://redis:6379/0
+      - TELEMETRY_API_KEY=test-api-key
     restart: unless-stopped
     depends_on:
       db:
@@ -23,11 +24,39 @@ services:
     networks:
       - fleet_net
 
+  worker:
+    build: ./backend
+    container_name: fleet_worker
+    command: python -m app.worker
+    environment:
+      - DATABASE_URL=postgresql://postgres:postgres@db:5432/robotfleet
+      - REDIS_URL=redis://redis:6379/0
+      - TELEMETRY_API_KEY=test-api-key
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    networks:
+      - fleet_net
+
   frontend:
     build: ./frontend/robot-fleet-dashboard
     container_name: fleet_frontend
     ports:
       - "5173:80"
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - fleet_net
+
+  simulator:
+    build: ./simulator
+    container_name: fleet_simulator
+    command: ["python", "-u", "robot_sim.py", "--api-url", "http://backend:8000/api/v1/telemetry", "--api-key", "test-api-key"]
     restart: unless-stopped
     depends_on:
       backend:

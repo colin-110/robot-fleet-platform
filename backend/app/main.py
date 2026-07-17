@@ -39,6 +39,9 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+
+
+
 # ── Lifespan ────────────────────────────────────────────────────────
 
 
@@ -62,6 +65,7 @@ async def lifespan(app: FastAPI):
     # Shutdown
     if manager._listener_task:
         manager._listener_task.cancel()
+        
     logger.info("Robot Fleet Platform shutting down")
 
 
