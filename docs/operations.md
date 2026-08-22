@@ -62,6 +62,23 @@ IMAGE_TAG=<sha> docker compose -f docker-compose.aws.yml -p fleetops pull
 IMAGE_TAG=<sha> docker compose -f docker-compose.aws.yml -p fleetops up -d
 ```
 
+### Provisioning the host
+
+[`scripts/deploy_aws.ps1`](../scripts/deploy_aws.ps1) creates the instance, and [`scripts/ec2_user_data.sh`](../scripts/ec2_user_data.sh) brings it to the state the rollout assumes. Four of those details are load-bearing rather than incidental:
+
+- **Tag `role=fleet-app`.** It is the SSM target the `deploy-aws` job selects on. An untagged instance is not a slow deploy, it is a silent one — `send-command` treats a target that matches nothing as a success.
+- **Instance profile `fleet-ssm-profile`** (`AmazonSSMManagedInstanceCore`). Without it the preinstalled SSM agent never registers and the host is invisible to Systems Manager, tag or no tag.
+- **Security group `fleet-ec2-sg`.** Not just any group that opens 80 and 22 — specifically the one the RDS and ElastiCache groups name as a source. A host in the wrong group provisions cleanly, starts cleanly, and then hangs on its first database connection, with nothing in the provisioning output to suggest why. The script checks this now and warns; `-SecurityGroupName` overrides it.
+- **User-data bootstrap.** Installs Docker with the Compose plugin, adds 1 GB of swap on the 1 GB box, and clones the repository to `/opt/fleetops` — the directory the rollout `cd`s into.
+
+The script is re-runnable, and repairs as well as creates. It reuses an instance already tagged `role=fleet-app`; failing that, it adopts an untagged one launched with the `fleet-key` pair — the shape a host provisioned before this script applied tags — by tagging it and attaching the instance profile, which EC2 permits on a running instance. So a host that predates any of this becomes SSM-manageable without being rebuilt. Only when neither exists does it launch. Pass `-ForceNewInstance` to add a second host deliberately, remembering that both will then match the CD job's tag target.
+
+User-data runs once, at first boot, so an adopted host never sees it. [`ec2_user_data.sh`](../scripts/ec2_user_data.sh) is written to be idempotent for exactly that case — copy it over and run it with `sudo` to install Docker and create the checkout. The script prints the two commands.
+
+Two steps stay manual, because both involve secrets that are deliberately not in the repository: writing `backend/.env` on the host, and `docker login ghcr.io` if the GHCR packages are private. Without the first the stack starts unconfigured; without the second `docker compose pull` fails with `denied`.
+
+The security group opens 22 (for the Prometheus tunnel below) and 80. Not 8000 — the backend port is never published, since nginx reaches it over the internal Compose network.
+
 Nginx serves the single-page application and proxies REST and WebSocket traffic to the backend container.
 
 ```
@@ -85,7 +102,7 @@ On every push and pull request to `main`:
 1. **`backend-test`** — `ruff check` across `backend/`, `scripts/`, and `simulator/`, plus `ruff format --check`. Both are blocking. Then pytest with coverage against real PostgreSQL and Redis service containers.
 2. **`frontend-test`** — ESLint (zero errors, zero warnings), Vitest with coverage, and a production Vite build. All blocking.
 3. **`publish-images`** — builds and pushes `backend`, `frontend`, and `simulator` images to GHCR on `main`, tagged both `latest` and the commit SHA. These are the images the host pulls; nothing is built on the instance.
-4. **`deploy-aws`** — gated SSM-based rollout, opt-in via a repository variable.
+4. **`deploy-aws`** — gated SSM-based rollout, opt-in via a repository variable. The AWS identity it assumes is created by [`scripts/setup_oidc_role.ps1`](../scripts/setup_oidc_role.ps1): a GitHub OIDC provider and a role trusted only by this repository on `main`, so the pipeline holds no long-lived key. Its one permission is `ssm:SendCommand`, conditioned on `ssm:resourceTag/role = fleet-app` — without that condition the role could run shell on every instance in the account. It resolves the tagged, online instances before sending anything and fails when there are none, then polls each invocation to completion and reports the host's stdout into the job log. `send-command` on its own is fire-and-forget against a target that need not exist, which is how a deploy that ran nowhere could report success. The host is reset to the deployed SHA rather than to `origin/main`, so the compose file and `prometheus.yml` on the box come from the same commit as the images `IMAGE_TAG` pins.
 
 ---
 
