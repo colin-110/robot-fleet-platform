@@ -332,68 +332,72 @@ async def robot_loop(
             
             # Trigger network blackout with random probability
             if not is_blacked_out and robot.status not in ("DEAD", "STOPPED"):
-                blackout_chance = 0.003 + ((100.0 - robot.network_health) / 100.0) * 0.015
+                blackout_chance = 0.0015 + ((100.0 - robot.network_health) / 100.0) * 0.008
                 if rng.random() < blackout_chance:
-                    blackout_duration = rng.uniform(30.0, 90.0)
+                    blackout_duration = rng.uniform(10.0, 25.0)
                     robot.blackout_until = now + blackout_duration
                     is_blacked_out = True
                     safe_print(f"[R{robot.robot_id:02d}] Telemetry drop: Network blackout started for {blackout_duration:.1f}s (network_health={robot.network_health:.1f}%)")
 
-            # Poll commands if not blacked out
-            if not is_blacked_out:
-                try:
-                    # POST /claim, not GET: claiming transitions commands to
-                    # DISPATCHED, so it is not a safe method.
-                    cmd_url = f"{base_api}/commands/{robot.robot_id}/claim"
-                    async with client.post(cmd_url, timeout=10.0) as cmd_resp:
-                        if cmd_resp.status == 200:
-                            data = await cmd_resp.json()
-                            for cmd_obj in data:
-                                cmd_id = cmd_obj["id"]
-                                cmd_action = cmd_obj.get("command_type") or cmd_obj.get("action")
-                                
-                                if cmd_id in robot.processed_command_ids:
-                                    # End-to-end idempotency: replay the result
-                                    # rather than executing the command twice.
-                                    await patch_command_status(
-                                        client, base_api, cmd_id, "COMPLETED",
-                                        result={"message": "Already processed"},
-                                    )
-                                    continue
+            # Commands still poll during a blackout — a blackout drops this
+            # robot's telemetry uplink, not its ability to receive control
+            # commands. Gating RETURN_TO_BASE/EMERGENCY_STOP on the same flag
+            # meant an operator's Stop could sit unapplied for up to 90s,
+            # which reads as a stuck button rather than realistic degraded
+            # comms.
+            try:
+                # POST /claim, not GET: claiming transitions commands to
+                # DISPATCHED, so it is not a safe method.
+                cmd_url = f"{base_api}/commands/{robot.robot_id}/claim"
+                async with client.post(cmd_url, timeout=10.0) as cmd_resp:
+                    if cmd_resp.status == 200:
+                        data = await cmd_resp.json()
+                        for cmd_obj in data:
+                            cmd_id = cmd_obj["id"]
+                            cmd_action = cmd_obj.get("command_type") or cmd_obj.get("action")
 
-                                robot.processed_command_ids.append(cmd_id)
-                                if len(robot.processed_command_ids) > 100:
-                                    robot.processed_command_ids.pop(0)
-
-                                await patch_command_status(client, base_api, cmd_id, "ACKNOWLEDGED")
-                                await patch_command_status(client, base_api, cmd_id, "EXECUTING")
-
-                                status_to_patch = "COMPLETED"
-
-                                if cmd_action == "RETURN_TO_BASE":
-                                    clear_mission(robot)
-                                    robot.returning_to_charge = True
-                                    robot.status = "ACTIVE"
-                                    robot.online = True
-                                    safe_print(f"[R{robot.robot_id:02d}] Executing RETURN_TO_BASE command (id={cmd_id})")
-                                elif cmd_action == "EMERGENCY_STOP":
-                                    robot.status = "STOPPED"
-                                    robot.speed = 0.0
-                                    clear_mission(robot)
-                                    robot.returning_to_charge = False
-                                    safe_print(f"[R{robot.robot_id:02d}] EMERGENCY STOP ACTIVATED (id={cmd_id})")
-                                elif cmd_action == "RESUME":
-                                    robot.status = "ACTIVE"
-                                    robot.online = True
-                                    safe_print(f"[R{robot.robot_id:02d}] RESUMED (id={cmd_id})")
-                                else:
-                                    status_to_patch = "FAILED"
-                                    
+                            if cmd_id in robot.processed_command_ids:
+                                # End-to-end idempotency: replay the result
+                                # rather than executing the command twice.
                                 await patch_command_status(
-                                    client, base_api, cmd_id, status_to_patch
+                                    client, base_api, cmd_id, "COMPLETED",
+                                    result={"message": "Already processed"},
                                 )
-                except Exception as e:
-                    logger.error(f"[R{robot.robot_id:02d}] Command poll error: {e}", exc_info=True)
+                                continue
+
+                            robot.processed_command_ids.append(cmd_id)
+                            if len(robot.processed_command_ids) > 100:
+                                robot.processed_command_ids.pop(0)
+
+                            await patch_command_status(client, base_api, cmd_id, "ACKNOWLEDGED")
+                            await patch_command_status(client, base_api, cmd_id, "EXECUTING")
+
+                            status_to_patch = "COMPLETED"
+
+                            if cmd_action == "RETURN_TO_BASE":
+                                clear_mission(robot)
+                                robot.returning_to_charge = True
+                                robot.status = "ACTIVE"
+                                robot.online = True
+                                safe_print(f"[R{robot.robot_id:02d}] Executing RETURN_TO_BASE command (id={cmd_id})")
+                            elif cmd_action == "EMERGENCY_STOP":
+                                robot.status = "STOPPED"
+                                robot.speed = 0.0
+                                clear_mission(robot)
+                                robot.returning_to_charge = False
+                                safe_print(f"[R{robot.robot_id:02d}] EMERGENCY STOP ACTIVATED (id={cmd_id})")
+                            elif cmd_action == "RESUME":
+                                robot.status = "ACTIVE"
+                                robot.online = True
+                                safe_print(f"[R{robot.robot_id:02d}] RESUMED (id={cmd_id})")
+                            else:
+                                status_to_patch = "FAILED"
+
+                            await patch_command_status(
+                                client, base_api, cmd_id, status_to_patch
+                            )
+            except Exception as e:
+                logger.error(f"[R{robot.robot_id:02d}] Command poll error: {e}", exc_info=True)
 
             # Meltdown / Battery exhaustion DEAD checks
             is_dead = (
@@ -725,115 +729,44 @@ async def emit_telemetry(robot: RobotState, queue: asyncio.Queue, rng: random.Ra
 
 
 async def telemetry_batcher(client: aiohttp.ClientSession, api_url: str, post_timeout_s: float, queue: asyncio.Queue):
+    # Flush on whichever comes first: 50 queued readings, or 1s since the
+    # oldest unflushed reading arrived. The old version reset its 1s wait on
+    # every new item, so with ~40 robots emitting every ~3.5s the queue almost
+    # never sat idle for a full second — the size trigger became the only one
+    # that ever fired, which at that arrival rate took 4-5s on its own. A
+    # STOPPED/RTB status could sit queued that whole time after the command
+    # already landed on the robot, which read as the dashboard being stuck.
+    MAX_BATCH = 50
+    MAX_WAIT_S = 1.0
+
     batch = []
     base_api = get_base_api(api_url)
     batch_url = f"{base_api}/telemetry/batch"
-    while True:
+    deadline = None
+
+    async def flush():
+        nonlocal deadline
         try:
-            payload = await asyncio.wait_for(queue.get(), timeout=1.0)
+            await post_telemetry(client, batch_url, batch, post_timeout_s)
+        except Exception as exc:
+            safe_print(f"[BATCHER] POST failed: {exc}")
+        batch.clear()
+        deadline = None
+
+    while True:
+        timeout = MAX_WAIT_S if deadline is None else max(0.0, deadline - time.monotonic())
+        try:
+            payload = await asyncio.wait_for(queue.get(), timeout=timeout)
             batch.append(payload)
-            if len(batch) >= 50:
-                try:
-                    await post_telemetry(client, batch_url, batch, post_timeout_s)
-                except Exception as exc:
-                    safe_print(f"[BATCHER] POST failed: {exc}")
-                batch.clear()
+            if deadline is None:
+                deadline = time.monotonic() + MAX_WAIT_S
+            if len(batch) >= MAX_BATCH:
+                await flush()
         except asyncio.TimeoutError:
             if batch:
-                try:
-                    await post_telemetry(client, batch_url, batch, post_timeout_s)
-                except Exception as exc:
-                    safe_print(f"[BATCHER] POST failed: {exc}")
-                batch.clear()
+                await flush()
         except asyncio.CancelledError:
             break
-
-
-async def fleet_scaling_loop(
-    robots: list[RobotState],
-    active_robot_tasks: dict[int, asyncio.Task],
-    client: aiohttp.ClientSession,
-    api_url: str,
-    queue: asyncio.Queue,
-    rng: random.Random,
-    ambient: float,
-    tick_min: float,
-    tick_max: float,
-    timeout: float,
-    radius: float,
-    initial_robots_count: int,
-    total_workers: int,
-    worker_index: int,
-):
-    max_robot_id = initial_robots_count * total_workers + worker_index * 1000000
-    
-    while True:
-        # Check size constraints
-        # Keep fleet size between 40 and 60.
-        # Random choice to scale up or down
-        await asyncio.sleep(rng.uniform(60.0, 120.0))
-        
-        current_count = len(robots)
-        action = None
-        if current_count < 40:
-            action = "deploy"
-        elif current_count > 60:
-            action = "retire"
-        else:
-            action = rng.choice(["deploy", "retire", "none"])
-            
-        if action == "deploy":
-            max_robot_id += 1
-            new_id = max_robot_id
-            start_x, start_y = random_point(rng, radius * 0.2)
-            new_robot = RobotState(
-                robot_id=new_id,
-                battery=100.0,
-                temperature=ambient,
-                x=start_x,
-                y=start_y,
-                home_x=0.0,
-                home_y=0.0,
-            )
-            robots.append(new_robot)
-            
-            # Start loop
-            task = asyncio.create_task(
-                robot_loop(
-                    new_robot,
-                    client=client,
-                    api_url=api_url,
-                    queue=queue,
-                    rng=random.Random(rng.randint(0, 1000000)),
-                    ambient_c=ambient,
-                    tick_min_s=tick_min,
-                    tick_max_s=tick_max,
-                    post_timeout_s=timeout,
-                )
-            )
-            active_robot_tasks[new_id] = task
-            safe_print(f"[FLEET] Deploying new robot R{new_id:02d} to the field.")
-            
-        elif action == "retire" and current_count > 10:
-            candidates = [r for r in robots if r.status != "DEAD"]
-            if not candidates:
-                candidates = robots
-                
-            selected = rng.choice(candidates)
-            rid = selected.robot_id
-            
-            # Remove mission
-            clear_mission(selected)
-            
-            # Stop task
-            if rid in active_robot_tasks:
-                task = active_robot_tasks[rid]
-                task.cancel()
-                del active_robot_tasks[rid]
-                
-            # Remove from list
-            robots.remove(selected)
-            safe_print(f"[FLEET] Retired robot R{rid:02d}. Recalled to workshop.")
 
 
 async def main_async(args, worker_index=0, total_workers=1):
@@ -915,26 +848,6 @@ async def main_async(args, worker_index=0, total_workers=1):
             )
             active_robot_tasks[robot.robot_id] = task
 
-        # Start fleet scaling daemon task
-        # scaling_task = asyncio.create_task(
-        #     fleet_scaling_loop(
-        #         robots=robots,
-        #         active_robot_tasks=active_robot_tasks,
-        #         client=client,
-        #         api_url=args.api_url,
-        #         queue=telemetry_queue,
-        #         rng=random.Random(args.seed + 777),
-        #         ambient=args.ambient,
-        #         tick_min=args.tick_min,
-        #         tick_max=args.tick_max,
-        #         timeout=args.timeout,
-        #         radius=args.radius,
-        #         initial_robots_count=args.robots if args.robots > 0 else 55,
-        #         total_workers=total_workers,
-        #         worker_index=worker_index,
-        #     )
-        # )
-
         try:
             while True:
                 await asyncio.sleep(1.0)
@@ -942,7 +855,6 @@ async def main_async(args, worker_index=0, total_workers=1):
             pass
         finally:
             dispatcher_task.cancel()
-            # scaling_task.cancel()
             batcher_task.cancel()
             for task in list(active_robot_tasks.values()):
                 task.cancel()

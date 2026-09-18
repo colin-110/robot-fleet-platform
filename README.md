@@ -13,7 +13,7 @@
 [![AWS](https://img.shields.io/badge/AWS-EC2%20%7C%20RDS%20%7C%20CloudFront-232F3E?style=flat-square&logo=amazon-aws&logoColor=white)](https://aws.amazon.com/)
 [![License](https://img.shields.io/badge/License-MIT-green?style=flat-square)](./LICENSE)
 
-### **[▶ Live Demo](https://d14zlr0p01xdp8.cloudfront.net)**
+### **[▶ Live Demo](https://robot-fleet-platform-n5nm32fap-colin-110s-projects.vercel.app)**
 
 <img src="docs/images/dashboard-overview.png" alt="Real-time robot fleet operations dashboard" width="100%">
 
@@ -160,12 +160,21 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"
 docker compose up --build -d
 ```
 
-That brings up the API, worker, dashboard, a 40-robot simulator, PostgreSQL, Redis, Prometheus, and Grafana.
+That brings up the API, worker, dashboard, a 40-robot simulator, PostgreSQL, and Redis.
 
 | Service | URL |
 | :--- | :--- |
 | Dashboard | http://localhost |
 | API documentation (Swagger) | http://localhost:8000/docs |
+
+Prometheus and Grafana are opt-in (Grafana alone is ~250MB of RAM most local runs don't need). Add them with:
+
+```bash
+docker compose --profile observability up --build -d
+```
+
+| Service | URL |
+| :--- | :--- |
 | Prometheus | http://localhost:9090 |
 | Grafana | http://localhost:3000 (admin/admin) |
 
