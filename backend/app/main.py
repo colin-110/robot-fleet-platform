@@ -20,7 +20,7 @@ from prometheus_client import CONTENT_TYPE_LATEST
 from sqlalchemy import text
 from starlette.websockets import WebSocketDisconnect
 
-from app import metrics
+from app import metrics, telemetry_buffer
 from app.auth import is_valid_api_key, verify_api_key
 from app.config import get_settings
 from app.database import engine
@@ -83,12 +83,29 @@ async def lifespan(app: FastAPI):
     # when Redis is actually meaningful here (multi-instance/AWS path) - a
     # single instance with websocket_backend=direct has nothing to
     # coordinate with.
+    # A 6-hour interval was sized for the old viewer-gated ingest rate. Run
+    # continuously (no gating) with settings.retention_days under a day, the
+    # worst-case unpruned peak is retention_days *plus* this interval — a
+    # long interval on a short retention window can itself blow the storage
+    # budget it's meant to protect. 30 minutes keeps that peak close to the
+    # configured retention window regardless of retention_days.
     pruner_task = asyncio.create_task(
         prune_loop(
             use_redis_lock=settings.websocket_backend == "redis",
             initial_delay_seconds=300,
-            interval_seconds=6 * 3600,
+            interval_seconds=1800,
         )
+    )
+
+    # Only meaningful on the direct-ingest path — the Redis-buffered path
+    # already batches writes through its own worker. 600s (10 min) is
+    # comfortably past Neon's fixed 5-minute suspend timeout, so compute gets
+    # a real idle window between flushes instead of being nudged awake just
+    # often enough that it never actually suspends.
+    buffer_flush_task = (
+        asyncio.create_task(telemetry_buffer.flush_loop(interval_seconds=600))
+        if not settings.opt_redis_buffer and settings.defer_writes_without_viewers
+        else None
     )
 
     yield
@@ -96,6 +113,8 @@ async def lifespan(app: FastAPI):
     if manager._listener_task:
         manager._listener_task.cancel()
     pruner_task.cancel()
+    if buffer_flush_task:
+        buffer_flush_task.cancel()
 
     # Drop this worker's gauge samples so a restart doesn't leave phantom
     # connections summed into the multiprocess registry.
@@ -165,6 +184,16 @@ app.include_router(auth_router)
 def root():
     """Root endpoint — confirms the API is running."""
     return {"message": "FleetOps API running", "version": "1.0.0"}
+
+
+# Process-liveness only, no database round trip. Docker's own healthcheck
+# polls every 15s forever - against a serverless Postgres (Neon) that only
+# accrues compute-hours while a query is actually running and suspends after
+# 5 idle minutes, a healthcheck that queries the DB every 15s is on its own
+# enough to keep it permanently awake, well beyond anything ingestion does.
+@app.api_route("/health/live", methods=["GET", "HEAD"], tags=["health"])
+def liveness():
+    return {"status": "ok"}
 
 
 # GET and HEAD: uptime monitors (UptimeRobot, Render's own probes, load
