@@ -45,6 +45,7 @@ from collections.abc import Callable
 import paho.mqtt.client as mqtt
 from paho.mqtt.packettypes import PacketTypes
 from paho.mqtt.properties import Properties
+from paho.mqtt.reasoncodes import ReasonCode
 
 from fleetops_agent import predict, wire
 from fleetops_agent.outbox import Outbox
@@ -93,6 +94,7 @@ class Agent:
         window: int = 2000,
         resend_after: float = 15.0,
         keepalive: int = 15,
+        tls: bool = False,
         ca_certs: str | None = None,
     ) -> None:
         """
@@ -102,7 +104,8 @@ class Agent:
         what a reconnect or a resend puts on the wire.
         ``resend_after``: seconds without a confirmation before everything
         unconfirmed is sent again.
-        ``ca_certs``: enables TLS, verifying the broker against this CA file.
+        ``tls``: connect with TLS, verifying the broker against the system's
+        CAs, or against ``ca_certs`` if given (which implies ``tls``).
         """
         self.robot_id = robot_id
         self.host, self.port = host, port
@@ -123,6 +126,7 @@ class Agent:
 
         self._lock = threading.Lock()
         self._connected = False
+        self._link_down = False  # drop_link() in force
         self._stored = 0  # the server's watermark for this outbox's stream
         self._sent_upto = 0  # highest number handed to the broker
         self._last_progress = time.monotonic()
@@ -144,7 +148,7 @@ class Agent:
             protocol=mqtt.MQTTv5,
         )
         self.client.username_pw_set(name, key)
-        if ca_certs:
+        if tls or ca_certs:
             self.client.tls_set(ca_certs=ca_certs)
         self.client.reconnect_delay_set(min_delay=1, max_delay=30)
         self.client.max_inflight_messages_set(50)
@@ -251,7 +255,7 @@ class Agent:
 
     # ── lifecycle ───────────────────────────────────────────────────
 
-    def start(self) -> None:
+    def _connect(self) -> None:
         props = Properties(PacketTypes.CONNECT)
         props.SessionExpiryInterval = SESSION_EXPIRY_SECONDS
         # clean_start=False on the first connection too, or the commands
@@ -260,10 +264,40 @@ class Agent:
             self.host, self.port, keepalive=self.keepalive, clean_start=False, properties=props
         )
         self.client.loop_start()
+
+    def start(self) -> None:
+        self._connect()
         self._sender = threading.Thread(
             target=self._send_loop, name=f"agent-{self.robot_id}", daemon=True
         )
         self._sender.start()
+
+    def drop_link(self) -> None:
+        """Lose the network, as the broker sees it: the connection ends and
+        the broker publishes the last will, so the robot shows offline. The
+        robot keeps working; whatever it sends meanwhile waits in the outbox
+        and goes out after ``restore_link``. For simulators and tests.
+        """
+        with self._lock:
+            if self._link_down:
+                return
+            self._link_down = True
+        self.client.disconnect(
+            reasoncode=ReasonCode(PacketTypes.DISCONNECT, "Disconnect with will message")
+        )
+        self.client.loop_stop()
+
+    def restore_link(self) -> None:
+        """Reconnect after ``drop_link``."""
+        with self._lock:
+            if not self._link_down:
+                return
+            self._link_down = False
+        self._connect()
+
+    @property
+    def link_down(self) -> bool:
+        return self._link_down
 
     def stop(self, timeout: float = 5.0) -> None:
         """Say offline and disconnect. Unconfirmed items stay in the outbox."""
