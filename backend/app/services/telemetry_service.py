@@ -12,9 +12,11 @@ from fastapi import BackgroundTasks
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
+from app.intelligence import fleet
 from app.models import Telemetry
 from app.repositories.telemetry_repo import TelemetryRepository, persist
 from app.schemas import TelemetryCreate
+from app.storage import job as rollups
 from app.websocket_manager import manager
 
 logger = logging.getLogger(__name__)
@@ -81,6 +83,9 @@ def _telemetry_to_broadcast_dict(t: Telemetry) -> dict:
         "network_health": t.network_health,
         "x": t.x,
         "y": t.y,
+        "vx": t.vx,
+        "vy": t.vy,
+        "battery_rate": t.battery_rate,
         "timestamp": _to_iso(t.timestamp),
     }
 
@@ -104,6 +109,8 @@ async def store_readings(db: AsyncSession, data: list[TelemetryCreate]) -> list[
     """``persist_readings`` and commit."""
     inserted = await persist_readings(db, data)
     await db.commit()
+    fleet.observe(inserted)
+    rollups.mark_dirty(inserted)
     return inserted
 
 

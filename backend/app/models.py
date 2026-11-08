@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy import (
     JSON,
+    BigInteger,
     Boolean,
     Column,
     DateTime,
@@ -18,6 +19,7 @@ from sqlalchemy import (
     String,
     UniqueConstraint,
     func,
+    text,
 )
 
 from app.database import Base
@@ -87,6 +89,11 @@ class RobotState(Base):
     network_health = Column(Float, nullable=True)
     x = Column(Float, nullable=True)
     y = Column(Float, nullable=True)
+    # Rates the robot's keyframe carried (per second), which the shared
+    # predictor carries x, y and battery forward with between keyframes.
+    vx = Column(Float, nullable=True)
+    vy = Column(Float, nullable=True)
+    battery_rate = Column(Float, nullable=True)
     # Smoothed battery drain in percent per minute; NULL until two readings
     # have been seen or after the battery starts charging.
     battery_drain_per_min = Column(Float, nullable=True)
@@ -148,6 +155,11 @@ class Telemetry(Base):
     network_health = Column(Float, nullable=True)
     x = Column(Float, nullable=True)
     y = Column(Float, nullable=True)
+    # Keyframe rates, per second (app/mqtt/predict.py). NULL for robots that
+    # send every reading, whose values are simply held.
+    vx = Column(Float, nullable=True)
+    vy = Column(Float, nullable=True)
+    battery_rate = Column(Float, nullable=True)
     timestamp = Column(DateTime(timezone=True), primary_key=True)
 
     def __repr__(self) -> str:
@@ -177,6 +189,127 @@ class Event(Base):
         # resent or redelivered event is skipped instead of stored twice.
         UniqueConstraint("robot_id", "timestamp", "message", name="uq_events_robot_time_message"),
     )
+
+
+class StoredWatermark(Base):
+    """How far each robot's outbox stream is committed.
+
+    ``seq`` is the highest sequence number such that every item of ``stream``
+    up to it is stored (or was given up by the robot). It is written after a
+    batch commits and is what the robot is told, so a robot deletes an item
+    from its outbox only once the item is safely in the database. See
+    ``app/mqtt/wire.py`` for the format and ``ingest.advance`` for the rule.
+    """
+
+    __tablename__ = "stored_watermarks"
+
+    robot_id = Column(Integer, primary_key=True)
+    stream = Column(String(64), nullable=False)
+    seq = Column(BigInteger, nullable=False)
+    updated_at = Column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+
+class RobotConfig(Base):
+    """A robot's settings: what the server wants and what the robot applied.
+
+    The desired settings are also published to the robot's retained
+    ``fleet/<id>/config`` topic; this row is the source the API republishes
+    from. ``version`` goes up on every change, and the robot reports back the
+    version it applied, so ``reported_version == version`` means in sync.
+    """
+
+    __tablename__ = "robot_configs"
+
+    robot_id = Column(Integer, primary_key=True)
+    desired = Column(JSON, nullable=False, default=dict)
+    version = Column(Integer, nullable=False, default=0)
+    updated_at = Column(DateTime(timezone=True), nullable=True)
+    reported = Column(JSON, nullable=True)
+    reported_rejected = Column(JSON, nullable=True)
+    reported_version = Column(Integer, nullable=True)
+    reported_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class Alarm(Base):
+    """A raised alarm: ACTIVE, then ACKNOWLEDGED by an operator, then CLEARED
+    when its condition recovers (it can also clear straight from ACTIVE).
+
+    At most one alarm per robot and kind is open at a time, enforced by a
+    partial unique index, so a condition that persists is one alarm, not one
+    per evaluation. See ``app/alarms/rules.py``.
+    """
+
+    __tablename__ = "alarms"
+
+    id = Column(Integer, primary_key=True)
+    robot_id = Column(Integer, nullable=False)
+    kind = Column(String(32), nullable=False)
+    severity = Column(String(16), nullable=False)
+    state = Column(String(16), nullable=False, default="ACTIVE")
+    message = Column(String(255), nullable=False)
+    value = Column(Float, nullable=True)
+    raised_at = Column(DateTime(timezone=True), nullable=False)
+    acknowledged_at = Column(DateTime(timezone=True), nullable=True)
+    acknowledged_by = Column(String(64), nullable=True)
+    cleared_at = Column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        Index(
+            "uq_alarms_open",
+            "robot_id",
+            "kind",
+            unique=True,
+            postgresql_where=text("state <> 'CLEARED'"),
+        ),
+        Index("ix_alarms_raised", raised_at.desc()),
+    )
+
+
+class FleetSetting(Base):
+    """Fleet-wide settings an operator changes at run time (the message budget)."""
+
+    __tablename__ = "fleet_settings"
+
+    key = Column(String(64), primary_key=True)
+    value = Column(JSON, nullable=False)
+    updated_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class _RollupColumns:
+    """Exact time-weighted aggregates of keyframe segments (app/storage/rollups.py)."""
+
+    robot_id = Column(Integer, primary_key=True)
+    bucket = Column(DateTime(timezone=True), primary_key=True)
+    seconds_covered = Column(Float, nullable=False)
+    keyframes = Column(Integer, nullable=False)
+    distance_m = Column(Float, nullable=False)
+    battery_avg = Column(Float, nullable=True)
+    battery_min = Column(Float, nullable=True)
+    battery_max = Column(Float, nullable=True)
+    temperature_avg = Column(Float, nullable=True)
+    temperature_max = Column(Float, nullable=True)
+    speed_avg = Column(Float, nullable=True)
+    battery_health_avg = Column(Float, nullable=True)
+    motor_health_avg = Column(Float, nullable=True)
+    sensor_health_avg = Column(Float, nullable=True)
+    network_health_avg = Column(Float, nullable=True)
+
+
+class TelemetryMinute(_RollupColumns, Base):
+    """One row per robot per minute. Kept a year (raw keyframes, 30 days)."""
+
+    __tablename__ = "telemetry_1m"
+
+
+class TelemetryHour(_RollupColumns, Base):
+    """One row per robot per hour, built from the minutes. Kept indefinitely."""
+
+    __tablename__ = "telemetry_1h"
 
 
 class User(Base):

@@ -21,23 +21,30 @@ from sqlalchemy import text
 from starlette.websockets import WebSocketDisconnect
 
 from app import device_keys
+from app.alarms import engine as alarm_engine
+from app.alarms.webhook import WebhookSender
 from app.auth import is_valid_api_key
+from app.budget import controller as budget_controller
 from app.command_timeouts import timeout_loop
 from app.config import get_settings
 from app.database import engine
 from app.logging_config import configure_logging
 from app.middleware import RateLimitMiddleware, RequestIDMiddleware
 from app.mqtt import commands as mqtt_commands
+from app.mqtt import config as mqtt_config
 from app.mqtt.ingest import IngestConsumer, relay_publisher
+from app.routes.alarms import router as alarms_router
 from app.routes.analytics import router as analytics_router
 from app.routes.auth import bootstrap_admin_user
 from app.routes.auth import router as auth_router
 from app.routes.commands import router as commands_router
 from app.routes.events import router as events_router
+from app.routes.fleet import router as fleet_router
 from app.routes.mqtt_auth import router as mqtt_auth_router
 from app.routes.robots import router as robots_router
 from app.routes.telemetry import router as telemetry_router
 from app.schemas import HealthResponse
+from app.storage.job import RollupJob
 from app.tickets import SCOPE_CONSOLE, verify_ticket
 from app.websocket_manager import manager
 
@@ -81,15 +88,40 @@ async def lifespan(app: FastAPI):
 
     timeout_task = asyncio.create_task(timeout_loop())
 
+    # Alarms are evaluated from memory; changes go to dashboards (and webhooks).
+    alarm_engine.engine = alarm_engine.AlarmEngine()
+    alarm_engine.engine.listeners.append(alarm_engine.broadcast)
+    alarm_task = asyncio.create_task(alarm_engine.engine.run(settings.alarm_interval_seconds))
+    # Exact rollups of the keyframes, every minute.
+    rollup_task = asyncio.create_task(RollupJob().run())
+
+    # The message budget (off until an operator sets one).
+    budget_controller.controller = budget_controller.BudgetController()
+    budget_task = asyncio.create_task(budget_controller.controller.run())
+
+    webhook_task = None
+    if settings.alarm_webhook_url and not settings.alarm_webhook_secret:
+        # Receivers verify the signature with the secret, so it must be one
+        # they may hold: never the master key.
+        logger.error("ALARM_WEBHOOK_URL is set without ALARM_WEBHOOK_SECRET; webhooks are off")
+    elif settings.alarm_webhook_url:
+        sender = WebhookSender(settings.alarm_webhook_url, settings.alarm_webhook_secret)
+        alarm_engine.engine.listeners.append(sender.listener)
+        webhook_task = asyncio.create_task(sender.run())
+
     # One consumer per process. The broker pins each client id to its
     # username, so this process must be the only one logging in as
     # MQTT_SERVICE_USERNAME: run a single worker.
     app.state.mqtt = IngestConsumer() if settings.mqtt_enabled else None
-    mqtt_task = None
+    mqtt_task = republish_task = None
     if app.state.mqtt:
         # Commands go out on the same connection.
         mqtt_commands.publisher = mqtt_commands.CommandPublisher(app.state.mqtt.client)
         app.state.mqtt.on_robot_online.append(mqtt_commands.publisher.push_pending_soon)
+        mqtt_config.publisher = mqtt_config.ConfigPublisher(app.state.mqtt.client)
+        republish_task = asyncio.create_task(
+            mqtt_config.publisher.republish_all(app.state.mqtt.connected)
+        )
         if settings.websocket_backend == "mqtt":
             manager.relay = relay_publisher(app.state.mqtt.client)
         mqtt_task = asyncio.create_task(app.state.mqtt.run())
@@ -100,10 +132,19 @@ async def lifespan(app: FastAPI):
     # delivers it again after the restart.
     if mqtt_task:
         mqtt_commands.publisher = None
+        mqtt_config.publisher = None
+        republish_task.cancel()
         manager.relay = None
         mqtt_task.cancel()
         await asyncio.gather(mqtt_task, return_exceptions=True)
     timeout_task.cancel()
+    alarm_task.cancel()
+    budget_task.cancel()
+    rollup_task.cancel()
+    budget_controller.controller = None
+    if webhook_task:
+        webhook_task.cancel()
+    alarm_engine.engine = None
     if key_refresh_task:
         key_refresh_task.cancel()
 
@@ -147,6 +188,8 @@ app.add_middleware(
 app.include_router(telemetry_router)
 app.include_router(commands_router)
 app.include_router(robots_router)
+app.include_router(alarms_router)
+app.include_router(fleet_router)
 app.include_router(analytics_router)
 app.include_router(events_router)
 app.include_router(auth_router)
@@ -230,7 +273,9 @@ async def websocket_endpoint(
     try:
         while True:
             try:
-                await asyncio.wait_for(websocket.receive_text(), timeout=30)
+                text = await asyncio.wait_for(websocket.receive_text(), timeout=30)
+                if text not in ("ping", "pong"):
+                    manager.handle_client_message(websocket, text)
             except asyncio.TimeoutError:
                 await websocket.send_text("ping")
     except WebSocketDisconnect:
