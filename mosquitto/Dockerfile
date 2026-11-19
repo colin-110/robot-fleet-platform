@@ -13,7 +13,9 @@
 # Without websockets: this broker only serves plain MQTT.
 
 ARG MOSQUITTO_VERSION=2.0.23
-ARG MOSQUITTO_SHA256=47d66fc98d9f8714bdc700dfe690dbe80c9fbe93c00a21b04dc61d00e1667b34
+# The tarball as re-released on 2026-11-17: signed by the maintainer (key
+# A0D6EEA1DCAE49A635A3B2F0779B22DFB3E717B7), same sources as the v2.0.23 tag.
+ARG MOSQUITTO_SHA256=dc815cbd9f27db2fa7fcb06390f7ec1d65b5300827f4c1c7402e62ce9cfd5660
 ARG GO_AUTH_COMMIT=2d2480add26eb4f1e7923a169e813228eb5c87eb
 
 FROM debian:trixie-slim AS mosquitto_builder

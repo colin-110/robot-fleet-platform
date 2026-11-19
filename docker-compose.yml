@@ -38,6 +38,10 @@ services:
       # machine only, so nothing else can reach the API to forge the header.)
       - TRUSTED_PROXY_COUNT=1
       - PYTHONPATH=.
+      # Settings come from env_file above, so the app reads no .env itself.
+      # In development backend/ is mounted at /app, and backend/.env is
+      # readable only by its owner (make_env.py), who need not be appuser.
+      - ENV_FILE=
       # One process: it owns the broker session that ingest runs on.
       - MQTT_ENABLED=true
       - MQTT_HOST=mqtt

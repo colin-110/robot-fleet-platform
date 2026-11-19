@@ -68,14 +68,8 @@ jobs:
         run: |
           cd backend && ruff format --check app tests
           cd .. && ruff format --check agent
-      # Applies every migration to a real TimescaleDB, so a migration that only
-      # works on plain Postgres (or not at all) fails here, not on deploy.
-      - name: Check migrations
-        env:
-          DATABASE_URL: postgresql://test_user:test_password@localhost:5432/fleet_test_db
-          TELEMETRY_API_KEY: ci-test-key-not-a-real-secret
-          PYTHONPATH: .
-        run: cd backend && alembic upgrade head && alembic downgrade base && alembic upgrade head
+      # Includes tests/test_migrations.py: every migration applied to a real
+      # TimescaleDB, undone and redone, and checked against the models.
       - name: Run Pytest
         env:
           DATABASE_URL: postgresql://test_user:test_password@localhost:5432/fleet_test_db
@@ -113,6 +107,43 @@ jobs:
       - name: Run Vitest
         run: cd frontend/robot-fleet-dashboard && npm run test:coverage
       - run: cd frontend/robot-fleet-dashboard && npm run build
+
+  # ── CI: End-to-end ─────────────────────────────────────────────────
+  # The whole stack as `docker compose up` runs it, driven by a real browser
+  # on a desktop and a phone screen: sign-in, the live fleet, a command, every
+  # page, and an accessibility scan.
+  e2e:
+    name: End-to-End Tests (Playwright)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: 'npm'
+          cache-dependency-path: frontend/robot-fleet-dashboard/package-lock.json
+      - name: Start the stack
+        run: |
+          python3 backend/make_env.py > /dev/null
+          docker compose up --build -d
+      - name: Install Playwright
+        run: |
+          cd frontend/robot-fleet-dashboard
+          npm ci
+          npx playwright install --with-deps chromium
+      - name: Wait for robots to report
+        run: sh frontend/robot-fleet-dashboard/e2e/wait-for-stack.sh https://localhost
+      - name: Run Playwright
+        run: cd frontend/robot-fleet-dashboard && npm run test:e2e
+      - name: Stack logs
+        if: failure()
+        run: docker compose logs --tail 100
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: failure()
+        with:
+          name: playwright-report
+          path: frontend/robot-fleet-dashboard/playwright-report
+          retention-days: 7
 
   # ── CI: Security ───────────────────────────────────────────────────
   security:
@@ -185,7 +216,7 @@ jobs:
   publish:
     name: Publish Images
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [ backend-test, frontend-test, security ]
+    needs: [ backend-test, frontend-test, e2e, security ]
     runs-on: ubuntu-latest
     permissions:
       contents: read

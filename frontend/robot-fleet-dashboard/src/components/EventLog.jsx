@@ -96,7 +96,8 @@ export default function EventLog({ events, variant = "panel", onViewAll }) {
         </div>
       )}
 
-      <div className="eventLog__scroll">
+      {/* Focusable, so the list can be scrolled from the keyboard too. */}
+      <div className="eventLog__scroll" tabIndex={0} role="region" aria-label="Fleet events">
         {visible.length > 0 ? (
           <ul className="eventList">
             {visible.map((event, index) => (

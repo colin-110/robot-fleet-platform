@@ -262,7 +262,9 @@ function FleetConsole() {
 
 function App() {
   const { status, loginRequired, demo } = useAuthGate();
-  const [session, setSession] = useState(() => getSession());
+  // Read the saved session before the first render: restoring it later, in an
+  // effect, left this state empty and sent a reload back to the login screen.
+  const [session, setSession] = useState(() => restoreSession() ?? getSession());
   // Sign-out, or an expired token the API rejected, returns to the login screen.
   useEffect(() => onSessionChange(setSession), []);
 

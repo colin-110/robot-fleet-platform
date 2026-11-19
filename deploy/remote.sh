@@ -68,3 +68,19 @@ ssh -i "$TMP/key" -o CertificateFile="$TMP/key-cert.pub" \
     -o UserKnownHostsFile="$KNOWN" -o StrictHostKeyChecking="$CHECK" \
     -o ConnectTimeout=20 -o ServerAliveInterval=30 \
     "$(cat "$TMP/target")" "sudo sh -c '${1:-DASHBOARD_ORIGINS=$DASHBOARD_ORIGINS sh /opt/fleetops/deploy/deploy.sh $HOST}'"
+
+# After a deployment: close SSH, wait for the API to come up, and check the
+# site from the outside.
+if [ -z "${1:-}" ]; then
+    close
+    trap - EXIT INT TERM
+    for _ in $(seq 30); do
+        python3 -c "import socket,sys; s=socket.socket(); s.settimeout(2); sys.exit(1 if s.connect_ex(('$HOST', 22)) == 0 else 0)" && break
+        sleep 2
+    done
+    for _ in $(seq 60); do
+        curl -fsS -o /dev/null "https://$HOST/api/v1/auth/config" 2>/dev/null && break
+        sleep 2
+    done
+    sh "$(dirname "$0")/smoke.sh" "$HOST" "${DASHBOARD_ORIGINS%%,*}"
+fi

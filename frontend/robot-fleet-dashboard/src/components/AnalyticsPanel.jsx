@@ -26,7 +26,9 @@ function AnalyticsPanel({ analytics }) {
   const batteryDistribution = analytics?.battery_distribution || [];
   const temperatureDistribution = analytics?.temperature_distribution || [];
   const missionCompletion = analytics?.mission_completion_count || [];
-  const statusBreakdown = analytics?.robot_status_breakdown || [];
+  // Only statuses some robot is in: a zero slice still took a padding gap and
+  // a legend entry, which broke the ring when the fleet shared one status.
+  const statusBreakdown = (analytics?.robot_status_breakdown || []).filter((s) => s.count > 0);
 
   return (
     <div style={{ display: "grid", gap: 16 }}>
@@ -72,7 +74,10 @@ function AnalyticsPanel({ analytics }) {
                 nameKey="status"
                 innerRadius={55}
                 outerRadius={90}
-                paddingAngle={3}
+                paddingAngle={statusBreakdown.length > 1 ? 3 : 0}
+                // The data refreshes every few seconds, and each refresh restarted
+                // the draw-in animation, so the ring was mostly seen half drawn.
+                isAnimationActive={false}
               >
                 {statusBreakdown.map((entry) => (
                   <Cell key={entry.status} fill={statusColor(entry.status)} />

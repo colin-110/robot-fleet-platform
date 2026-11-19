@@ -27,12 +27,26 @@ if config.config_file_name is not None:
 target_metadata = Base.metadata
 
 
+def include_object(obj, name, type_, reflected, compare_to):
+    """Leave out the time index TimescaleDB adds to every hypertable.
+
+    ``create_hypertable`` creates ``<table>_<time column>_idx`` by itself. It
+    is not in the models, so autogenerate would otherwise propose dropping it.
+    """
+    if type_ == "index" and reflected and compare_to is None:
+        columns = [c.name for c in obj.columns]
+        if len(columns) == 1 and name == f"{obj.table.name}_{columns[0]}_idx":
+            return False
+    return True
+
+
 def run_migrations_offline() -> None:
     """Run migrations in 'offline' mode."""
     url = config.get_main_option("sqlalchemy.url")
     context.configure(
         url=url,
         target_metadata=target_metadata,
+        include_object=include_object,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
     )
@@ -42,7 +56,9 @@ def run_migrations_offline() -> None:
 
 def do_run_migrations(connection):
     """Run migrations against a given connection."""
-    context.configure(connection=connection, target_metadata=target_metadata)
+    context.configure(
+        connection=connection, target_metadata=target_metadata, include_object=include_object
+    )
     with context.begin_transaction():
         context.run_migrations()
 

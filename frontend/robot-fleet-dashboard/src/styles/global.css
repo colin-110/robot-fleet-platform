@@ -34,7 +34,8 @@
   /* Text */
   --text: #e8ebf2;
   --text-2: #9aa4b4;
-  --muted: #6a7488;
+  /* At least 4.5:1 on every dark surface: WCAG AA for small text. */
+  --muted: #8891a3;
   --text-secondary: var(--text-2);
   --text-muted: var(--muted);
 
@@ -142,7 +143,8 @@
 
   --text: #101828;
   --text-2: #4a5567;
-  --muted: #737e91;
+  /* 5.5:1 on white, 4.9:1 on the palest panel: WCAG AA for small text. */
+  --muted: #5f6979;
 
   --accent: #2563eb;
   --accent-2: #1d4ed8;

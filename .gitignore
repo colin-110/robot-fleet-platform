@@ -144,3 +144,8 @@ desktop.ini
 *.zip
 test.json
 compose_fix.yml
+
+# Playwright output
+test-results/
+playwright-report/
+frontend/robot-fleet-dashboard/e2e/.auth/
